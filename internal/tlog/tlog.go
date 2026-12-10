@@ -5,6 +5,7 @@
 //	enclave      a running enclave registers its quote + SPKI once
 //	action       an enclave records a side effect (post, commit, exec) it signed
 //	usage        an enclave records a signed, hash-chained usage statement
+//	inference    an enclave records a signed, hash-chained receipt for one model call
 //
 // Verifiers only accept measurements that appear here (measurement
 // transparency); reconciliation walks action entries back to a measurement.
@@ -84,6 +85,62 @@ func (u Usage) SigningBytes() []byte {
 // Hash is what the next statement's Prev must equal.
 func (u Usage) Hash() string {
 	s := sha256.Sum256(u.SigningBytes())
+	return hex.EncodeToString(s[:])
+}
+
+// Token-count sources, from strongest to weakest claim. Verifiers and bills
+// can refuse the weaker ones (bill --count-source).
+const (
+	// CountInEnclave: the model ran inside the measured boundary and the
+	// measured code counted the tokens it generated. The count is as good as
+	// the published counter.
+	CountInEnclave = "in_enclave"
+	// CountUpstreamReported: the model ran elsewhere (e.g. a vendor API) and
+	// the measured code relayed the usage that upstream returned, unchanged.
+	// The signature proves the relay, not that upstream counted honestly;
+	// UpstreamUsageHash pins the exact bytes relayed.
+	CountUpstreamReported = "upstream_reported"
+)
+
+// Inference is a signed receipt for one model call:
+//
+//	Sign_enclave( H(prompt) ‖ H(output) ‖ H(reasoning) ‖ N_in ‖ N_reason ‖ N_out ‖ model ‖ source )
+//
+// Hidden reasoning is never revealed: only its hash and token count are
+// signed. Receipts from one enclave form a hash chain like Usage statements
+// (Seq from 0, Prev = Hash of the previous receipt), so a provider can't drop
+// a receipt to hide a call and a tenant can't drop one to dodge a charge.
+type Inference struct {
+	SPKIHash         string `json:"spki_hash"`
+	Seq              uint64 `json:"seq"`
+	Prev             string `json:"prev"`                     // hex sha256 of the previous receipt's signing bytes; "" for seq 0
+	PromptHash       string `json:"prompt_hash"`              // sha256 of the exact prompt sent to the model
+	OutputHash       string `json:"output_hash"`              // sha256 of the visible output returned to the caller
+	ReasoningHash    string `json:"reasoning_hash,omitempty"` // sha256 of hidden reasoning, when the counter could see it
+	Model            string `json:"model"`                    // model id that served the call, as known to the counter
+	ModelHost        string `json:"model_host"`
+	InputTokens      uint64 `json:"input_tokens"`
+	CacheReadTokens  uint64 `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens uint64 `json:"cache_write_tokens,omitempty"`
+	// ReasoningTokens is 0 when upstream folds reasoning into OutputTokens
+	// and reports no split (the Anthropic Messages API does this).
+	ReasoningTokens   uint64 `json:"reasoning_tokens"`
+	OutputTokens      uint64 `json:"output_tokens"`
+	CountSource       string `json:"count_source"`                  // CountInEnclave or CountUpstreamReported
+	UpstreamUsageHash string `json:"upstream_usage_hash,omitempty"` // sha256 of the raw usage JSON upstream returned
+	Time              int64  `json:"time"`
+	Sig               []byte `json:"sig"` // ECDSA over Inference with Sig empty
+}
+
+func (n Inference) SigningBytes() []byte {
+	n.Sig = nil
+	b, _ := json.Marshal(n)
+	return b
+}
+
+// Hash is what the next receipt's Prev must equal.
+func (n Inference) Hash() string {
+	s := sha256.Sum256(n.SigningBytes())
 	return hex.EncodeToString(s[:])
 }
 

@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/mike-boodoo/attestd/internal/tlog"
 )
 
 type Model interface {
@@ -132,37 +134,63 @@ func (s SimGitHub) Write(repo, body, client string) (string, error) {
 // AnthropicModel calls the Messages API. Key comes from ANTHROPIC_API_KEY inside the TEE.
 type AnthropicModel struct {
 	Key, Model string
-	MaxTokens  int // default 280 (a post); use more for reviews
+	MaxTokens  int    // default 280 (a post); use more for reviews
+	API        string // default https://api.anthropic.com
 	HTTP       *http.Client
 }
 
 func (m AnthropicModel) Complete(ctx context.Context, prompt string) (string, string, error) {
+	c, err := m.CompleteUsage(ctx, prompt)
+	return c.Text, c.Host, err
+}
+
+// CompleteUsage relays the usage block the API returned. The model runs
+// outside the TEE, so the counts are upstream_reported: the receipt proves
+// this measured code passed them on unchanged (UpstreamRaw is hashed into
+// it), not that they are right. Extended thinking, if enabled, is billed
+// inside output_tokens; the API reports no separate reasoning count.
+func (m AnthropicModel) CompleteUsage(ctx context.Context, prompt string) (Completion, error) {
 	maxTok := m.MaxTokens
 	if maxTok == 0 {
 		maxTok = 280
+	}
+	api := m.API
+	if api == "" {
+		api = "https://api.anthropic.com"
 	}
 	body, _ := json.Marshal(map[string]any{
 		"model": m.Model, "max_tokens": maxTok,
 		"messages": []map[string]string{{"role": "user", "content": prompt}},
 	})
-	req, _ := http.NewRequestWithContext(ctx, "POST", "https://api.anthropic.com/v1/messages", bytes.NewReader(body))
+	req, _ := http.NewRequestWithContext(ctx, "POST", api+"/v1/messages", bytes.NewReader(body))
 	req.Header.Set("x-api-key", m.Key)
 	req.Header.Set("anthropic-version", "2023-06-01")
 	req.Header.Set("content-type", "application/json")
 	resp, err := client(m.HTTP).Do(req)
 	if err != nil {
-		return "", "", err
+		return Completion{}, err
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != 200 {
-		return "", "", fmt.Errorf("anthropic: %s: %s", resp.Status, raw)
+		return Completion{}, fmt.Errorf("anthropic: %s: %s", resp.Status, raw)
 	}
 	var out struct {
+		Model   string                        `json:"model"`
 		Content []struct{ Type, Text string } `json:"content"`
+		Usage   json.RawMessage               `json:"usage"`
 	}
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return "", "", err
+		return Completion{}, err
+	}
+	var u struct {
+		Input      uint64 `json:"input_tokens"`
+		Output     uint64 `json:"output_tokens"`
+		CacheRead  uint64 `json:"cache_read_input_tokens"`
+		CacheWrite uint64 `json:"cache_creation_input_tokens"`
+	}
+	if len(out.Usage) == 0 || json.Unmarshal(out.Usage, &u) != nil {
+		return Completion{}, fmt.Errorf("anthropic: response has no usage block")
 	}
 	var sb strings.Builder
 	for _, c := range out.Content {
@@ -170,7 +198,15 @@ func (m AnthropicModel) Complete(ctx context.Context, prompt string) (string, st
 			sb.WriteString(c.Text)
 		}
 	}
-	return sb.String(), "api.anthropic.com", nil
+	host := strings.TrimPrefix(strings.TrimPrefix(api, "https://"), "http://")
+	model := out.Model
+	if model == "" {
+		model = m.Model
+	}
+	return Completion{Text: sb.String(), Host: host, Model: model, Usage: TokenUsage{
+		Input: u.Input, CacheRead: u.CacheRead, CacheWrite: u.CacheWrite, Output: u.Output,
+		Source: tlog.CountUpstreamReported, UpstreamRaw: []byte(out.Usage),
+	}}, nil
 }
 
 // XSink posts via X API v2 with an OAuth 2.0 user-context token (tweet.write).

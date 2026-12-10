@@ -45,6 +45,7 @@ func runApp(args []string) {
 	kbsFetch := fs.String("kbs-fetch", "", "comma-separated secrets to fetch at startup (to prove the broker path)")
 	receipts := fs.Bool("receipts", true, "sign every response (Attestd-Receipt) so attestation survives a TLS-terminating edge")
 	meterEvery := fs.Duration("meter-every", 0, "post signed usage statements to the log this often (0 = off)")
+	tokenReceipts := fs.Bool("token-receipts", true, "sign a receipt (tokens in/reasoning/out, model, prompt and output hashes) for every model call and log it")
 	fs.Parse(args)
 
 	img, err := os.ReadFile(*image)
@@ -63,7 +64,11 @@ func runApp(args []string) {
 	a := &agent{
 		mr: tee.mr, id: id, lc: lc,
 		model: egress.SimModel{}, sink: &egress.SimPlatform{Path: *platform},
-		reviewer: review.SimReviewer{}, comments: egress.SimGitHub{Path: *platform},
+		reviewer: egress.Local{M: review.SimReviewer{}, Name: "sim-reviewer-1"}, comments: egress.SimGitHub{Path: *platform},
+	}
+	if *tokenReceipts {
+		a.ledger = meter.NewLedger(id.Key, id.SPKIHash)
+		a.ledger.Post = func(n tlog.Inference) (int64, error) { return lc.Append("/v1/inference", n) }
 	}
 
 	// Secrets: from the key broker after attestation, or (pre-broker) from env.
@@ -120,8 +125,9 @@ type agent struct {
 	sink     egress.Sink
 	reviewer egress.Model
 	comments egress.CommentSink
-	meter    *meter.Meter // nil = metering off
-	brokered []string     // secret names received from the key broker
+	meter    *meter.Meter  // nil = metering off
+	ledger   *meter.Ledger // nil = no per-call token receipts
+	brokered []string      // secret names received from the key broker
 }
 
 func (a *agent) count(name string, n int) {
@@ -141,6 +147,9 @@ func (a *agent) routes() http.Handler {
 			return
 		}
 		posted, err := a.meter.Flush()
+		if err == nil && a.ledger != nil {
+			err = a.ledger.Flush()
+		}
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
@@ -159,14 +168,12 @@ func (a *agent) act(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "need prompt", 400)
 		return
 	}
-	text, host, err := a.model.Complete(r.Context(), in.Prompt)
+	c, rcpt, err := a.callModel(r.Context(), a.model, in.Prompt)
 	if err != nil {
 		http.Error(w, err.Error(), 502)
 		return
 	}
-	a.count("model_calls", 1)
-	a.count("model_prompt_bytes", len(in.Prompt))
-	a.count("model_response_bytes", len(text))
+	text, host := c.Text, c.Host
 	artifact, err := a.sink.Publish(r.Context(), text)
 	if err != nil {
 		http.Error(w, err.Error(), 502)
@@ -182,7 +189,7 @@ func (a *agent) act(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "published but log append failed: "+err.Error(), 500)
 		return
 	}
-	writeJSON(w, map[string]any{"artifact_id": artifact, "text": text, "prompt_hash": act.PromptHash})
+	writeJSON(w, map[string]any{"artifact_id": artifact, "text": text, "prompt_hash": act.PromptHash, "inference": rcpt})
 }
 
 // POST /review {"repo","pr","head_sha","diff"} → reviewer model → PR comment →
@@ -198,14 +205,12 @@ func (a *agent) review(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	prompt := review.Prompt(req)
-	text, host, err := a.reviewer.Complete(r.Context(), prompt)
+	c, rcpt, err := a.callModel(r.Context(), a.reviewer, prompt)
 	if err != nil {
 		http.Error(w, err.Error(), 502)
 		return
 	}
-	a.count("model_calls", 1)
-	a.count("model_prompt_bytes", len(prompt))
-	a.count("model_response_bytes", len(text))
+	text, host := c.Text, c.Host
 	verdict, findings, err := review.Parse(text)
 	if err != nil {
 		http.Error(w, "nothing posted: "+err.Error(), 502)
@@ -230,8 +235,41 @@ func (a *agent) review(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, map[string]any{
 		"comment_id": comment, "verdict": verdict, "findings": findings,
-		"log_index": idx, "body": body, "action": act,
+		"log_index": idx, "body": body, "action": act, "inference": rcpt,
 	})
+}
+
+// inferenceReply is the receipt as the caller gets it. Logged is false when
+// the log was unreachable: the receipt is signed and queued, and goes out
+// before the next one.
+type inferenceReply struct {
+	Receipt  tlog.Inference `json:"receipt"`
+	LogIndex int64          `json:"log_index"`
+	Logged   bool           `json:"logged"`
+}
+
+// callModel runs one model call, counts it, and signs its token receipt.
+// The receipt is signed before any side effect: the tokens were spent
+// whether or not the post that follows succeeds.
+func (a *agent) callModel(ctx context.Context, m egress.Model, prompt string) (egress.Completion, *inferenceReply, error) {
+	c, err := egress.Call(ctx, m, prompt)
+	if err != nil {
+		return c, nil, err
+	}
+	a.count("model_calls", 1)
+	a.count("model_prompt_bytes", len(prompt))
+	a.count("model_response_bytes", len(c.Text))
+	if a.ledger == nil {
+		return c, nil, nil
+	}
+	n, idx, err := a.ledger.Record(prompt, c)
+	if n.Sig == nil {
+		return c, nil, err // nothing signed: the model reported no usage
+	}
+	if err != nil {
+		log.Printf("ledger: %v (will retry)", err)
+	}
+	return c, &inferenceReply{Receipt: n, LogIndex: idx, Logged: err == nil}, nil
 }
 
 func (a *agent) logAction(act *tlog.Action) (int64, error) {

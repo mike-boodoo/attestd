@@ -25,6 +25,7 @@ import (
 //	POST /v1/enclave                               Enclave   — ReportData must match PubKey
 //	POST /v1/action                                Action    — Sig must verify under a registered enclave
 //	POST /v1/usage                                 Usage     — Sig must verify under a registered enclave
+//	POST /v1/inference                             Inference — Sig must verify under a registered enclave
 //	GET  /v1/entries?kind=
 //	GET  /v1/sth
 //	GET  /v1/proof?index=
@@ -94,6 +95,27 @@ func (l *Log) Handler(builderToken string) http.Handler {
 			return
 		}
 		l.appendAndReply(w, "usage", u)
+	})
+	mux.HandleFunc("POST /v1/inference", func(w http.ResponseWriter, r *http.Request) {
+		var n Inference
+		if err := json.NewDecoder(r.Body).Decode(&n); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if n.CountSource != CountInEnclave && n.CountSource != CountUpstreamReported {
+			http.Error(w, "unknown count_source", http.StatusBadRequest)
+			return
+		}
+		enc, ok := l.FindEnclave(n.SPKIHash)
+		if !ok {
+			http.Error(w, "unknown enclave", http.StatusForbidden)
+			return
+		}
+		if err := VerifyEnclaveSig(enc, n.SigningBytes(), n.Sig); err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		l.appendAndReply(w, "inference", n)
 	})
 	mux.HandleFunc("GET /v1/entries", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, l.List(r.URL.Query().Get("kind")))

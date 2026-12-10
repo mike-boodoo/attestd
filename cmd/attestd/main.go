@@ -16,6 +16,7 @@
 //	attestd edge           --upstream URL [--tamper]   stand-in for a TLS-terminating CDN edge
 //	attestd curl           [-d BODY] URL               request + verify the enclave's receipt
 //	attestd bill           --prices F [--invoice F]    rebuild usage from signed statements, check an invoice
+//	attestd verify-usage   --receipt F [--prompt F]    check one model call's signed token receipt
 package main
 
 import (
@@ -80,6 +81,8 @@ func main() {
 		runEdge(args)
 	case "curl":
 		runCurl(args)
+	case "verify-usage":
+		runVerifyUsage(args)
 	case "bill":
 		runBill(args)
 	case "native-post":
@@ -185,6 +188,6 @@ func must(err error) {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: attestd {vendor-keygen|measure|log|publish|app|gate|canary|reconcile|review|verify-review|native-post|kbs|admit|edge|curl|bill} [flags]")
+	fmt.Fprintln(os.Stderr, "usage: attestd {vendor-keygen|measure|log|publish|app|gate|canary|reconcile|review|verify-review|native-post|kbs|admit|edge|curl|bill|verify-usage} [flags]")
 	os.Exit(2)
 }

@@ -11,7 +11,7 @@ You need Go 1.22 or newer. Everything runs on your machine with simulated hardwa
 ```
 ./demo-review.sh   # the code-review bot example (start here)
 ./demo.sh          # the X-bot example, with the gate, canaries and reconcile (also needs curl, python3)
-./demo-platform.sh # the platform layers: key broker, admission, edge receipts, metered billing
+./demo-platform.sh # the platform layers: key broker, admission, edge receipts, metered billing, token receipts
 go test ./...      # all tests (the edge Worker test also needs node)
 ```
 
@@ -120,7 +120,8 @@ The diff hash covers exact bytes, so the verifier needs the same diff file the r
 | `kbs` | Key broker: releases a secret over mTLS only to an RA-TLS workload that passes policy and that the secret's rule allows. |
 | `admit` | Kubernetes validating webhook: confidential runtime class, digest-pinned images, published initdata. |
 | `curl` / `edge` | Verify a response's receipt through any edge / stand in for a TLS-terminating CDN (`--tamper` to misbehave). |
-| `bill` | Rebuild usage from signed, chained statements in the log; check an invoice against it. |
+| `bill` | Rebuild usage from signed, chained statements and token receipts in the log; check an invoice against it. |
+| `verify-usage` | Check one model call's token receipt against the log and, optionally, your own prompt, output and upstream usage JSON. |
 | `reconcile` | Compares the destination's records with the attested actions. Each artifact ends up as **attested**, **bypass** (the credential was used outside the enclave), **orphan** (claimed but missing) or **invalid** (broken chain). |
 
 ## Platform layers: an attested Render
@@ -133,6 +134,7 @@ A platform like Render runs many tenants on shared Kubernetes nodes behind a CDN
 | control plane | `admit` webhook + `deploy/k8s` | a pod gets scheduled only in its own confidential VM (Kata + CoCo), with digest-pinned images and initdata whose hash is published | what actually ran; the broker and receipts check that at run time, against the same hash |
 | edge | receipts, `edge/worker.js`, gate `"receipt": true` | a response came unmodified from the attested enclave, for this request and this nonce, through any TLS-terminating edge | confidentiality: the edge can read traffic, it just can't change or forge it |
 | billing | `--meter-every`, `bill` | every billed unit is covered by a usage statement the measured code signed, in an unbroken chain | that the meter counts the right things; it must be in the published image, or the tenant could under-count |
+| tokens | token receipts, `verify-usage`, `bill --count-source` | each model call's input, reasoning and output tokens, the model, and the prompt and output hashes were signed by the measured code, in an unbroken chain | that the count is true when the model runs outside the TEE: then the receipt proves a faithful relay, not a correct count |
 
 ### Key broker
 
@@ -167,6 +169,38 @@ attestd bill --prices prices.json --invoice invoice.json   # exit 1: OVERCHARGED
 
 Counting stops at the first `chain_gap`, `chain_fork`, `chain_break` or `bad_signature`, and the break is reported. Usage the provider can't back with signed statements can't be billed.
 
+### Token receipts
+
+Every model call the app makes gets a signed receipt, on by default (`--token-receipts=false` turns it off):
+
+```
+Sign_enclave( H(prompt) ‖ H(output) ‖ H(reasoning) ‖ N_in ‖ N_cache ‖ N_reason ‖ N_out ‖ model ‖ count_source ‖ seq ‖ prev )
+```
+
+The app returns the receipt in the `inference` field of `/act` and `/review` responses and appends it to the log (`inference` entries). Each enclave's receipts form a hash chain like usage statements, so dropping one to hide a call, or to dodge a charge, breaks the chain. Hidden reasoning is never returned. The receipt carries only its hash and token count, so you can see how many reasoning tokens you paid for without seeing the reasoning itself.
+
+```
+curl -sk -X POST https://<app>/act -d '{"prompt":"..."}' > act.json
+attestd verify-usage --receipt act.json --prompt prompt.txt --output output.txt
+attestd bill --prices prices.json --count-source in_enclave --invoice invoice.json
+```
+
+`bill` keys token counters per model (`output_tokens/claude-sonnet-5-5`), so `prices.json` can price each model separately. Raising any count in a receipt breaks its signature, and `bill` stops counting at the first bad receipt, as it does for usage statements.
+
+**How much a receipt proves depends on `count_source`:**
+
+| `count_source` | when | what the signature proves |
+|---|---|---|
+| `in_enclave` | the model runs inside the measured image (`egress.Local`, the sim model) | the published code counted these tokens. The count is as good as the published counter. In production, the counter must be the serving model's own tokenizer, in the image. |
+| `upstream_reported` | the model is a remote API (`--real`: the Anthropic Messages API) | the measured code passed on the provider's `usage` block unchanged. `upstream_usage_hash` pins its exact bytes. It does **not** prove the provider counted honestly. |
+
+Use `bill --count-source in_enclave` to pay only for counts the measured code made itself. A model that reports no usage gets no receipt and the call fails: a receipt saying "0 tokens" would be a false statement. The Anthropic API includes extended-thinking tokens in `output_tokens` and reports no separate count, so relayed receipts show `reasoning_tokens: 0`.
+
+What receipts don't settle:
+
+- **Which weights ran.** The quote covers the image. Weights loaded at runtime are covered only if the measured loader checks them against a published hash, and `attestd` does not do that yet.
+- **Why the tokens were spent.** A receipt proves how many tokens one call used, not why an agent made fourteen calls instead of one. `prompt_hash` lets you check that the prompt was the one you sent; it doesn't show a hidden system prompt you never saw.
+
 ## Feedback signals
 
 - **Coverage:** attested requests ÷ all requests through the gate.
@@ -194,5 +228,7 @@ Only `simTEE.Quote` and `quote.SimVerifier` are simulated. To go real, replace t
 - `verify-review` needs the live log; the bundle it writes is a record, not yet something you can recheck offline.
 - The broker's TLS key is generated on each start, so its pin changes on restart. Give it a persistent key before production use.
 - The receipt middleware buffers whole responses, so it doesn't support streaming. Streaming would need per-chunk receipts or a trailer.
+- Token receipts for remote models (`upstream_reported`) attest the relay, not the count. Closing that gap needs the model, or at least its tokenizer and sampler, inside the TEE, or receipts signed by the provider's own attested serving stack.
+- The sim tokenizer (`egress.CountTokens`) splits on words and punctuation. It stands in for a real model tokenizer.
 - Metering trusts the measured meter to count honestly. A wrong counter is a reproducible bug in published code, not a hidden markup, but it is still wrong.
 - The attestation proves *which code* acted. It doesn't prove the human didn't choose the prompt. `prompt_hash` is logged so that claim can be judged.

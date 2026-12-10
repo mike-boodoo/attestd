@@ -4,6 +4,7 @@
 #   2. admission    — only confidential, digest-pinned pods with published initdata
 #   3. receipts     — attestation that survives a TLS-terminating edge (and catches a tampering one)
 #   4. metering     — signed usage statements, and an invoice checked against them
+#   5. token receipts — a signed receipt per model call (tokens in/reasoning/out, model), checked by the caller
 # Needs go, curl and python3.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -110,7 +111,8 @@ done
 step "4. metering and the bill"
 curl -sk -X POST https://127.0.0.1:8443/meter/flush; echo
 cat > "$W/prices.json" <<'EOF'
-{"requests": 0.01, "handler_ms": 0.001, "model_calls": 0.05, "resp_bytes": 0.00001}
+{"requests": 0.01, "handler_ms": 0.001, "model_calls": 0.05, "resp_bytes": 0.00001,
+ "input_tokens/sim-model-1": 0.001, "reasoning_tokens/sim-model-1": 0.004, "output_tokens/sim-model-1": 0.004}
 EOF
 $A bill --prices "$W/prices.json"
 $A bill --prices "$W/prices.json" --json | python3 -c '
@@ -124,3 +126,25 @@ echo "-- honest invoice"
 $A bill --prices "$W/prices.json" --invoice "$W/honest.json" | tail -1
 echo "-- invoice with 3x the requests"
 $A bill --prices "$W/prices.json" --invoice "$W/inflated.json" | tail -2 || echo "(exit $?)"
+
+step "5. per-call token receipts"
+curl -sk -X POST https://127.0.0.1:8443/act -d '{"prompt":"summarise the incident"}' > "$W/act.json"
+python3 - "$W/act.json" "$W/prompt.txt" "$W/output.txt" <<'PY2'
+import json, sys
+r = json.load(open(sys.argv[1]))
+n = r["inference"]["receipt"]
+print(f'receipt seq={n["seq"]} model={n["model"]} in={n["input_tokens"]} reasoning={n["reasoning_tokens"]} out={n["output_tokens"]} source={n["count_source"]}')
+print(f'  reasoning text: not in the response; reasoning_hash={n["reasoning_hash"][:16]}…')
+open(sys.argv[2], "w").write("summarise the incident")
+open(sys.argv[3], "w").write(r["text"])
+PY2
+echo "-- caller checks the receipt against its own prompt and output"
+$A verify-usage --receipt "$W/act.json" --prompt "$W/prompt.txt" --output "$W/output.txt"
+echo "-- the same receipt with reasoning_tokens raised 10x"
+python3 -c '
+import json, sys
+r = json.load(open(sys.argv[1])); n = r["inference"]["receipt"]; n["reasoning_tokens"] *= 10
+json.dump(r, open(sys.argv[2], "w"))' "$W/act.json" "$W/padded.json"
+$A verify-usage --receipt "$W/padded.json" | tail -1 || echo "(exit $?)"
+echo "-- --count-source sets which counts a bill accepts. Accepting only relayed counts (the sim has none):"
+$A bill --prices "$W/prices.json" --count-source upstream_reported | grep -E 'not billed|tokens' | head -4
