@@ -1,0 +1,12 @@
+# Deploy with `npx wrangler deploy`. Route the attested hostname to this Worker;
+# ORIGIN is the attested app (the enclave), reachable only from Cloudflare.
+name = "attestd-edge"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+ORIGIN = "https://origin.example.com"
+LOG_URL = "https://log.example.com"
+VENDOR_PUB = "REPLACE_WITH_VENDOR_ROOTS"
+MIN_TCB = "3"
+MAX_QUOTE_AGE_S = "86400"

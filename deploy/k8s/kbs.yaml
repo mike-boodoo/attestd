@@ -1,0 +1,34 @@
+# The key broker. Run it where the PLATFORM OPERATOR has no access — the
+# customer's own account or a separate trust domain. If the operator can read
+# this pod's environment, attestation protects nothing.
+# The pin it logs at startup ("broker pin ...") goes into agent.yaml initdata.
+# Note: this pod's key is generated on each start, so the pin changes on
+# restart; give it a persistent key before production use. UNTESTED.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: attestd-kbs, namespace: customer-trust}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: attestd-kbs}}
+  template:
+    metadata: {labels: {app: attestd-kbs}}
+    spec:
+      containers:
+        - name: kbs
+          image: ghcr.io/mike-boodoo/attestd@sha256:REPLACE_WITH_DIGEST
+          args: [kbs, --addr=:7443, --rules=/rules/secrets.json, --log=https://log.example.com,
+                 --vendor-pub=REPLACE_WITH_VENDOR_ROOTS, --min-tcb=3]
+          envFrom: [{secretRef: {name: agent-credentials}}]   # ANTHROPIC_API_KEY, X_USER_TOKEN, GITHUB_TOKEN
+          volumeMounts: [{name: rules, mountPath: /rules}]
+      volumes: [{name: rules, configMap: {name: kbs-rules}}]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: kbs-rules, namespace: customer-trust}
+data:
+  secrets.json: |
+    {
+      "ANTHROPIC_API_KEY": {"from_env": "ANTHROPIC_API_KEY", "allow": ["REPLACE_WITH_INITDATA_SHA256"]},
+      "X_USER_TOKEN":      {"from_env": "X_USER_TOKEN",      "allow": ["REPLACE_WITH_INITDATA_SHA256"]},
+      "GITHUB_TOKEN":      {"from_env": "GITHUB_TOKEN",      "allow": ["REPLACE_WITH_INITDATA_SHA256"]}
+    }

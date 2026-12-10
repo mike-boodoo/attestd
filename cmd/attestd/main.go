@@ -11,6 +11,11 @@
 //	attestd review         --app URL --repo O/R ...    ask the attested reviewer to review a PR diff
 //	attestd verify-review  --repo O/R --comment ID ... check a review comment's attestation
 //	attestd native-post    --platform FILE             simulate a post that bypasses the enclave
+//	attestd kbs            --rules FILE ...            key broker: secrets only to attested workloads
+//	attestd admit          --log URL ...               Kubernetes admission webhook (confidential pods only)
+//	attestd edge           --upstream URL [--tamper]   stand-in for a TLS-terminating CDN edge
+//	attestd curl           [-d BODY] URL               request + verify the enclave's receipt
+//	attestd bill           --prices F [--invoice F]    rebuild usage from signed statements, check an invoice
 package main
 
 import (
@@ -67,6 +72,16 @@ func main() {
 		runReview(args)
 	case "verify-review":
 		runVerifyReview(args)
+	case "kbs":
+		runKBS(args)
+	case "admit":
+		runAdmit(args)
+	case "edge":
+		runEdge(args)
+	case "curl":
+		runCurl(args)
+	case "bill":
+		runBill(args)
 	case "native-post":
 		fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 		pf := fs.String("platform", "platform.jsonl", "")
@@ -170,6 +185,6 @@ func must(err error) {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: attestd {vendor-keygen|measure|log|publish|app|gate|canary|reconcile|review|verify-review|native-post} [flags]")
+	fmt.Fprintln(os.Stderr, "usage: attestd {vendor-keygen|measure|log|publish|app|gate|canary|reconcile|review|verify-review|native-post|kbs|admit|edge|curl|bill} [flags]")
 	os.Exit(2)
 }

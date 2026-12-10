@@ -11,7 +11,8 @@ You need Go 1.22 or newer. Everything runs on your machine with simulated hardwa
 ```
 ./demo-review.sh   # the code-review bot example (start here)
 ./demo.sh          # the X-bot example, with the gate, canaries and reconcile (also needs curl, python3)
-go test ./...      # all tests
+./demo-platform.sh # the platform layers: key broker, admission, edge receipts, metered billing
+go test ./...      # all tests (the edge Worker test also needs node)
 ```
 
 ## Example: an attested code-review bot
@@ -116,7 +117,55 @@ The diff hash covers exact bytes, so the verifier needs the same diff file the r
 | `gate` | Formal-style proxy that is fail-closed for `attest:true` routes. It records every verification and request and serves a dashboard at `/_gate/`, with JSON at `/_gate/api/stats`. |
 | `canary` | Starts one server per failure mode (forged vendor, debug TEE, stale TCB, unpublished image, replayed quote, stale quote, plain TLS) plus a good one. The gate must reject each bad one for the exact reason and accept the good one. |
 | `review` / `verify-review` | Ask the attested reviewer to review a PR diff, and check a review comment's attestation. `POST /review` on the app does diff → reviewer model → PR comment → signed action. |
+| `kbs` | Key broker: releases a secret over mTLS only to an RA-TLS workload that passes policy and that the secret's rule allows. |
+| `admit` | Kubernetes validating webhook: confidential runtime class, digest-pinned images, published initdata. |
+| `curl` / `edge` | Verify a response's receipt through any edge / stand in for a TLS-terminating CDN (`--tamper` to misbehave). |
+| `bill` | Rebuild usage from signed, chained statements in the log; check an invoice against it. |
 | `reconcile` | Compares the destination's records with the attested actions. Each artifact ends up as **attested**, **bypass** (the credential was used outside the enclave), **orphan** (claimed but missing) or **invalid** (broken chain). |
+
+## Platform layers: an attested Render
+
+A platform like Render runs many tenants on shared Kubernetes nodes behind a CDN that terminates TLS. Attestation has to sit at the right layer for that to mean anything. A node quote says nothing about one tenant's container, and RA-TLS stops at the edge. These four pieces cover the layers the RA-TLS core above doesn't:
+
+| layer | piece | what it proves | what it doesn't |
+|---|---|---|---|
+| pod sandbox | `kbs` key broker | secrets (model key, X token, GitHub token) reach only a workload whose quote passes policy **and** whose measurement the secret's rule names | that the workload uses them well |
+| control plane | `admit` webhook + `deploy/k8s` | a pod gets scheduled only in its own confidential VM (Kata + CoCo), with digest-pinned images and initdata whose hash is published | what actually ran; the broker and receipts check that at run time, against the same hash |
+| edge | receipts, `edge/worker.js`, gate `"receipt": true` | a response came unmodified from the attested enclave, for this request and this nonce, through any TLS-terminating edge | confidentiality: the edge can read traffic, it just can't change or forge it |
+| billing | `--meter-every`, `bill` | every billed unit is covered by a usage statement the measured code signed, in an unbroken chain | that the meter counts the right things; it must be in the published image, or the tenant could under-count |
+
+### Key broker
+
+```
+attestd kbs --rules secrets.json            # prints "broker pin <hex>"
+attestd app ... --kbs https://broker:7443 --kbs-pin <hex> --real
+```
+
+`secrets.json` maps each secret to the measurements allowed to read it: `{"GITHUB_TOKEN": {"from_env": "GITHUB_TOKEN", "allow": ["<mr_image>"]}}`. The workload's RA-TLS certificate is its mTLS client certificate, so the handshake proves it holds the quoted key, and an unattested caller never reaches a handler. With `--kbs` set, the app has no env fallback. Every grant and refusal goes to the broker's audit log. Run the broker where the platform operator has no access (the tenant's own account), or none of this holds.
+
+### Admission
+
+`attestd admit` is a validating webhook (`failurePolicy: Fail`) for namespaces labelled `attestd.dev/enforce=true`. It denies `not_confidential_runtime`, `image_not_pinned`, `no_initdata` and `unknown_measurement`. The measurement is sha256 of the initdata annotation's exact bytes. CoCo binds that digest into the hardware report (HOSTDATA on SEV-SNP, MRCONFIGID on TDX), so the webhook at deploy time and the broker at run time check the same value. `deploy/k8s/` has the webhook, an agent deployment and the broker. These manifests are **untested on a cluster**.
+
+### Edge receipts
+
+Every app response carries `Attestd-Receipt: base64url(claims).base64url(r||s)`, signed by the key the quote binds. The claims cover method, path, status, request and response body hashes, the caller's nonce, and the time. Three verifiers ship:
+
+- `attestd curl URL`: one request, prints `ATTESTED` or `NOT ATTESTED: <reason>`.
+- the gate, with `{"prefix": "/bot/", "upstream": "https://edge…", "receipt": true}`: fails closed with 502 and records coverage, as RA-TLS routes do.
+- `edge/worker.js`: a Cloudflare Worker doing the same check where Cloudflare already terminates TLS. `go test ./internal/receipt` runs it under node against live Go servers. Deploy with `wrangler deploy` (`edge/wrangler.toml`).
+
+`attestd edge [--tamper]` stands in for the CDN in the demo. It shows that RA-TLS can't be checked through an edge, and that receipts catch one rewriting a single word.
+
+### Metering
+
+`app --meter-every 1m` counts requests, bytes, handler time and model calls. Each period, it signs a statement with the enclave key and appends it to the log (`usage` entries). The statements form a hash chain. The log only accepts statements signed by a registered enclave, and `bill` re-checks every signature and link:
+
+```
+attestd bill --prices prices.json --invoice invoice.json   # exit 1: OVERCHARGED
+```
+
+Counting stops at the first `chain_gap`, `chain_fork`, `chain_break` or `bad_signature`, and the break is reported. Usage the provider can't back with signed statements can't be billed.
 
 ## Feedback signals
 
@@ -133,6 +182,8 @@ Only `simTEE.Quote` and `quote.SimVerifier` are simulated. To go real, replace t
 - **Quote:** dstack's `GetQuote` on `/var/run/dstack.sock`, `go-tdx-guest`, or `go-sev-guest`.
 - **Verifier:** verify Intel DCAP or AMD VCEK chains and map them to `quote.Body` (RTMR3/compose-hash → `MRImage`, TEE_TCB_SVN → `TCB`, REPORTDATA → `ReportData`).
 - **Canaries on hardware:** forged, replayed, stale, unpublished and plain-TLS evidence can be made without the vendor key. Debug and stale-TCB canaries need a real debug or unpatched canary VM.
+- **Pod sandbox:** run the app as a Kata + Confidential Containers pod (`deploy/k8s/agent.yaml`). Map the initdata digest from HOSTDATA/MRCONFIGID to `MRImage` in the real verifier.
+- **Edge Worker:** it checks sim vendor signatures itself. With real hardware, verify the AMD/Intel chains server-side and have the Worker check a signed verdict, or run a DCAP/VCEK verifier in WASM.
 - **Real egress:** `app --real` uses `ANTHROPIC_API_KEY`, `X_USER_TOKEN` (X API v2 `POST /2/tweets`) and `GITHUB_TOKEN` (`POST /repos/{o}/{r}/issues/{n}/comments`). It is untested here. Provision these secrets inside the TEE only, otherwise reconcile will (correctly) report bypasses.
 
 ## Known gaps
@@ -141,4 +192,7 @@ Only `simTEE.Quote` and `quote.SimVerifier` are simulated. To go real, replace t
 - The log recomputes the tree on each read (O(n)). Move to Tessera/Trillian at scale.
 - The private OID `1.3.6.1.4.1.59999.1.1` is a placeholder.
 - `verify-review` needs the live log; the bundle it writes is a record, not yet something you can recheck offline.
+- The broker's TLS key is generated on each start, so its pin changes on restart. Give it a persistent key before production use.
+- The receipt middleware buffers whole responses, so it doesn't support streaming. Streaming would need per-chunk receipts or a trailer.
+- Metering trusts the measured meter to count honestly. A wrong counter is a reproducible bug in published code, not a hidden markup, but it is still wrong.
 - The attestation proves *which code* acted. It doesn't prove the human didn't choose the prompt. `prompt_hash` is logged so that claim can be judged.

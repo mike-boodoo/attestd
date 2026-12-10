@@ -1,0 +1,69 @@
+# attestd admit: refuses pods in attestd.dev/enforce namespaces unless they
+# run in a confidential VM (Kata + CoCo), use digest-pinned images, and carry
+# initdata whose sha256 is published in the transparency log.
+# Needs cert-manager for the serving certificate. UNTESTED on a real cluster.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: attestd-system
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata: {name: attestd-selfsigned, namespace: attestd-system}
+spec: {selfSigned: {}}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata: {name: attestd-admit, namespace: attestd-system}
+spec:
+  secretName: attestd-admit-tls
+  dnsNames: [attestd-admit.attestd-system.svc]
+  issuerRef: {name: attestd-selfsigned}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: attestd-admit, namespace: attestd-system}
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: attestd-admit}}
+  template:
+    metadata: {labels: {app: attestd-admit}}
+    spec:
+      containers:
+        - name: admit
+          image: ghcr.io/mike-boodoo/attestd@sha256:REPLACE_WITH_DIGEST
+          args: [admit, --addr=:8442, --log=https://log.example.com,
+                 --runtime-classes=kata-qemu-snp,kata-qemu-tdx]
+          ports: [{containerPort: 8442}]
+          readinessProbe: {httpGet: {path: /healthz, port: 8442, scheme: HTTPS}}
+          volumeMounts: [{name: tls, mountPath: /tls, readOnly: true}]
+      volumes: [{name: tls, secret: {secretName: attestd-admit-tls}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: attestd-admit, namespace: attestd-system}
+spec:
+  selector: {app: attestd-admit}
+  ports: [{port: 443, targetPort: 8442}]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: attestd-admit
+  annotations:
+    cert-manager.io/inject-ca-from: attestd-system/attestd-admit
+webhooks:
+  - name: pods.attestd.dev
+    admissionReviewVersions: [v1]
+    sideEffects: None
+    failurePolicy: Fail          # fail closed: webhook down = no new pods
+    timeoutSeconds: 5
+    namespaceSelector:
+      matchLabels: {attestd.dev/enforce: "true"}
+    rules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods]
+    clientConfig:
+      service: {name: attestd-admit, namespace: attestd-system, path: /validate}

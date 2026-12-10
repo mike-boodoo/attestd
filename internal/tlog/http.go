@@ -24,6 +24,7 @@ import (
 //	POST /v1/measurement   (Bearer builderToken)  Measurement
 //	POST /v1/enclave                               Enclave   — ReportData must match PubKey
 //	POST /v1/action                                Action    — Sig must verify under a registered enclave
+//	POST /v1/usage                                 Usage     — Sig must verify under a registered enclave
 //	GET  /v1/entries?kind=
 //	GET  /v1/sth
 //	GET  /v1/proof?index=
@@ -77,6 +78,23 @@ func (l *Log) Handler(builderToken string) http.Handler {
 		}
 		l.appendAndReply(w, "action", a)
 	})
+	mux.HandleFunc("POST /v1/usage", func(w http.ResponseWriter, r *http.Request) {
+		var u Usage
+		if err := json.NewDecoder(r.Body).Decode(&u); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		enc, ok := l.FindEnclave(u.SPKIHash)
+		if !ok {
+			http.Error(w, "unknown enclave", http.StatusForbidden)
+			return
+		}
+		if err := VerifyEnclaveSig(enc, u.SigningBytes(), u.Sig); err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		l.appendAndReply(w, "usage", u)
+	})
 	mux.HandleFunc("GET /v1/entries", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, l.List(r.URL.Query().Get("kind")))
 	})
@@ -113,6 +131,15 @@ func (l *Log) FindEnclave(spki string) (Enclave, bool) {
 }
 
 func VerifyActionSig(e Enclave, a Action) error {
+	if err := VerifyEnclaveSig(e, a.SigningBytes(), a.Sig); err != nil {
+		return fmt.Errorf("action signature invalid")
+	}
+	return nil
+}
+
+// VerifyEnclaveSig checks an ECDSA ASN.1 signature over sha256(msg) under the
+// enclave's registered key.
+func VerifyEnclaveSig(e Enclave, msg, sig []byte) error {
 	der, err := hex.DecodeString(e.PubKey)
 	if err != nil {
 		return err
@@ -125,9 +152,9 @@ func VerifyActionSig(e Enclave, a Action) error {
 	if !ok {
 		return fmt.Errorf("enclave key is not ECDSA")
 	}
-	d := sha256.Sum256(a.SigningBytes())
-	if !ecdsa.VerifyASN1(ec, d[:], a.Sig) {
-		return fmt.Errorf("action signature invalid")
+	d := sha256.Sum256(msg)
+	if !ecdsa.VerifyASN1(ec, d[:], sig) {
+		return fmt.Errorf("signature invalid")
 	}
 	return nil
 }
@@ -189,6 +216,21 @@ func (c Client) Entries(kind string) ([]Indexed, error) {
 	defer resp.Body.Close()
 	var out []Indexed
 	return out, json.NewDecoder(resp.Body).Decode(&out)
+}
+
+// Enclave finds a registered enclave by SPKI hash.
+func (c Client) Enclave(spki string) (Enclave, error) {
+	ents, err := c.Entries("enclave")
+	if err != nil {
+		return Enclave{}, err
+	}
+	for _, it := range ents {
+		var e Enclave
+		if json.Unmarshal(it.Data, &e) == nil && e.SPKIHash == spki {
+			return e, nil
+		}
+	}
+	return Enclave{}, fmt.Errorf("no enclave with spki %.12s… in log", spki)
 }
 
 func (c Client) Proof(i int64) (Proof, error) {
