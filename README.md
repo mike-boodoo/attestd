@@ -41,7 +41,7 @@ To see a finished attestation without running anything, open [`examples/code-rev
 
 ### Use it step by step
 
-Each command runs in its own terminal (or add `&`). These are the same steps `demo-review.sh` runs.
+These are the same steps `demo-review.sh` runs. `log` and `app` keep running, so start them in their own terminals (or add `&`). You need two files: `reviewer-compose.yml`, any file that describes the reviewer build (its hash is the measurement), and `pr.diff`, a unified diff such as `git diff main...HEAD > pr.diff`. To use the demo's files, copy `examples/code-review.diff` to `pr.diff`.
 
 ```
 go build -o bin/attestd ./cmd/attestd
@@ -133,7 +133,7 @@ Only `simTEE.Quote` and `quote.SimVerifier` are simulated. To go real, replace t
 - **Quote:** dstack's `GetQuote` on `/var/run/dstack.sock`, `go-tdx-guest`, or `go-sev-guest`.
 - **Verifier:** verify Intel DCAP or AMD VCEK chains and map them to `quote.Body` (RTMR3/compose-hash → `MRImage`, TEE_TCB_SVN → `TCB`, REPORTDATA → `ReportData`).
 - **Canaries on hardware:** forged, replayed, stale, unpublished and plain-TLS evidence can be made without the vendor key. Debug and stale-TCB canaries need a real debug or unpatched canary VM.
-- **Real egress:** `app --real` uses `ANTHROPIC_API_KEY`, `X_USER_TOKEN` (X API v2 `POST /2/tweets`) and `GITHUB_TOKEN` (`POST /repos/{o}/{r}/issues/{n}/comments`). It is untested here. Provision both secrets inside the TEE only, otherwise reconcile will (correctly) report bypasses.
+- **Real egress:** `app --real` uses `ANTHROPIC_API_KEY`, `X_USER_TOKEN` (X API v2 `POST /2/tweets`) and `GITHUB_TOKEN` (`POST /repos/{o}/{r}/issues/{n}/comments`). It is untested here. Provision these secrets inside the TEE only, otherwise reconcile will (correctly) report bypasses.
 
 ## Known gaps
 
