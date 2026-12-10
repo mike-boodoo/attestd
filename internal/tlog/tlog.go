@@ -1,0 +1,277 @@
+// Package tlog is an append-only Merkle log (RFC 6962/9162 hashing) with
+// signed tree heads. It holds three kinds of entries:
+//
+//	measurement  a builder publishes an expected MRImage (reproducible build output)
+//	enclave      a running enclave registers its quote + SPKI once
+//	action       an enclave records a side effect (post, commit, exec) it signed
+//
+// Verifiers only accept measurements that appear here (measurement
+// transparency); reconciliation walks action entries back to a measurement.
+package tlog
+
+import (
+	"bufio"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"sync"
+	"time"
+)
+
+type Entry struct {
+	Kind string          `json:"kind"`
+	Time int64           `json:"time"`
+	Data json.RawMessage `json:"data"`
+}
+
+type Measurement struct {
+	MRImage string `json:"mr_image"`
+	Name    string `json:"name"`
+	Source  string `json:"source,omitempty"` // git rev / build recipe
+}
+
+type Enclave struct {
+	SPKIHash string `json:"spki_hash"`
+	PubKey   string `json:"pubkey"` // hex PKIX DER, to verify action signatures
+	Quote    []byte `json:"quote"`
+}
+
+// Action is what an enclave signs when it causes an effect outside itself.
+type Action struct {
+	Dest         string `json:"dest"`        // "x.com", "git:github.com/o/r", "exec"
+	ArtifactID   string `json:"artifact_id"` // tweet id, commit sha, run id
+	PromptHash   string `json:"prompt_hash"`
+	ResponseHash string `json:"response_hash"`
+	ModelHost    string `json:"model_host,omitempty"`
+	SPKIHash     string `json:"spki_hash"`
+	Time         int64  `json:"time"`
+	Sig          []byte `json:"sig"` // ECDSA over Action with Sig empty
+}
+
+func (a Action) SigningBytes() []byte {
+	a.Sig = nil
+	b, _ := json.Marshal(a)
+	return b
+}
+
+type STH struct {
+	Size int64  `json:"size"`
+	Root string `json:"root"`
+	Time int64  `json:"time"`
+	Sig  []byte `json:"sig"`
+}
+
+func (s STH) signingBytes() []byte {
+	s.Sig = nil
+	b, _ := json.Marshal(s)
+	return b
+}
+
+func VerifySTH(pub ed25519.PublicKey, s STH) bool {
+	return ed25519.Verify(pub, s.signingBytes(), s.Sig)
+}
+
+// ---- Merkle hashing ----
+
+func leafHash(b []byte) []byte {
+	h := sha256.New()
+	h.Write([]byte{0})
+	h.Write(b)
+	return h.Sum(nil)
+}
+
+func nodeHash(l, r []byte) []byte {
+	h := sha256.New()
+	h.Write([]byte{1})
+	h.Write(l)
+	h.Write(r)
+	return h.Sum(nil)
+}
+
+func split(n int) int {
+	k := 1
+	for k<<1 < n {
+		k <<= 1
+	}
+	return k
+}
+
+func mth(leaves [][]byte) []byte {
+	switch len(leaves) {
+	case 0:
+		s := sha256.Sum256(nil)
+		return s[:]
+	case 1:
+		return leaves[0]
+	}
+	k := split(len(leaves))
+	return nodeHash(mth(leaves[:k]), mth(leaves[k:]))
+}
+
+func path(m int, leaves [][]byte) [][]byte {
+	n := len(leaves)
+	if n <= 1 {
+		return nil
+	}
+	k := split(n)
+	if m < k {
+		return append(path(m, leaves[:k]), mth(leaves[k:]))
+	}
+	return append(path(m-k, leaves[k:]), mth(leaves[:k]))
+}
+
+// VerifyInclusion implements RFC 9162 §2.1.3.2.
+func VerifyInclusion(entry []byte, index, size int64, proof [][]byte, root []byte) bool {
+	if index >= size {
+		return false
+	}
+	fn, sn := index, size-1
+	r := leafHash(entry)
+	for _, p := range proof {
+		if sn == 0 {
+			return false
+		}
+		if fn&1 == 1 || fn == sn {
+			r = nodeHash(p, r)
+			if fn&1 == 0 {
+				for fn&1 == 0 && fn != 0 {
+					fn >>= 1
+					sn >>= 1
+				}
+			}
+		} else {
+			r = nodeHash(r, p)
+		}
+		fn >>= 1
+		sn >>= 1
+	}
+	return sn == 0 && hex.EncodeToString(r) == hex.EncodeToString(root)
+}
+
+// ---- Log ----
+
+type Log struct {
+	mu      sync.RWMutex
+	path    string
+	raw     [][]byte
+	leaves  [][]byte
+	entries []Entry
+	key     ed25519.PrivateKey
+}
+
+// Open loads (or creates) a JSONL-backed log. Recomputing the tree on each
+// read is O(n); fine to ~10^5 entries. Swap in Trillian/Tessera beyond that.
+func Open(path string, key ed25519.PrivateKey) (*Log, error) {
+	l := &Log{path: path, key: key}
+	f, err := os.OpenFile(path, os.O_RDONLY|os.O_CREATE, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 1<<20), 16<<20)
+	for sc.Scan() {
+		line := append([]byte(nil), sc.Bytes()...)
+		var e Entry
+		if err := json.Unmarshal(line, &e); err != nil {
+			return nil, err
+		}
+		l.raw = append(l.raw, line)
+		l.leaves = append(l.leaves, leafHash(line))
+		l.entries = append(l.entries, e)
+	}
+	return l, sc.Err()
+}
+
+func (l *Log) Append(kind string, data any) (int64, error) {
+	d, err := json.Marshal(data)
+	if err != nil {
+		return 0, err
+	}
+	e := Entry{Kind: kind, Time: time.Now().Unix(), Data: d}
+	line, _ := json.Marshal(e)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	f, err := os.OpenFile(l.path, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := f.Write(append(line, '\n')); err != nil {
+		f.Close()
+		return 0, err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return 0, err
+	}
+	f.Close()
+	l.raw = append(l.raw, line)
+	l.leaves = append(l.leaves, leafHash(line))
+	l.entries = append(l.entries, e)
+	return int64(len(l.leaves) - 1), nil
+}
+
+func (l *Log) STH() STH {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	s := STH{Size: int64(len(l.leaves)), Root: hex.EncodeToString(mth(l.leaves)), Time: time.Now().Unix()}
+	s.Sig = ed25519.Sign(l.key, s.signingBytes())
+	return s
+}
+
+type Proof struct {
+	Index int64    `json:"index"`
+	Size  int64    `json:"size"`
+	Entry string   `json:"entry"` // exact bytes of the leaf
+	Path  []string `json:"path"`
+	Root  string   `json:"root"`
+}
+
+func (l *Log) Prove(index int64) (Proof, error) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if index < 0 || index >= int64(len(l.leaves)) {
+		return Proof{}, errors.New("index out of range")
+	}
+	p := Proof{Index: index, Size: int64(len(l.leaves)), Entry: string(l.raw[index]), Root: hex.EncodeToString(mth(l.leaves))}
+	for _, h := range path(int(index), l.leaves) {
+		p.Path = append(p.Path, hex.EncodeToString(h))
+	}
+	return p, nil
+}
+
+func (p Proof) Verify() bool {
+	root, err := hex.DecodeString(p.Root)
+	if err != nil {
+		return false
+	}
+	var pp [][]byte
+	for _, s := range p.Path {
+		b, err := hex.DecodeString(s)
+		if err != nil {
+			return false
+		}
+		pp = append(pp, b)
+	}
+	return VerifyInclusion([]byte(p.Entry), p.Index, p.Size, pp, root)
+}
+
+type Indexed struct {
+	Index int64 `json:"index"`
+	Entry
+}
+
+func (l *Log) List(kind string) []Indexed {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	var out []Indexed
+	for i, e := range l.entries {
+		if kind == "" || e.Kind == kind {
+			out = append(out, Indexed{int64(i), e})
+		}
+	}
+	return out
+}
