@@ -8,6 +8,8 @@
 //	attestd gate           --addr :8080 ...            attestation-aware proxy + feedback dashboard
 //	attestd canary         --gate URL ...              prove the verifier still says no
 //	attestd reconcile      --log URL --platform FILE   destination records vs attested actions
+//	attestd review         --app URL --repo O/R ...    ask the attested reviewer to review a PR diff
+//	attestd verify-review  --repo O/R --comment ID ... check a review comment's attestation
 //	attestd native-post    --platform FILE             simulate a post that bypasses the enclave
 package main
 
@@ -61,12 +63,23 @@ func main() {
 		runCanary(args)
 	case "reconcile":
 		runReconcile(args)
+	case "review":
+		runReview(args)
+	case "verify-review":
+		runVerifyReview(args)
 	case "native-post":
 		fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 		pf := fs.String("platform", "platform.jsonl", "")
 		text := fs.String("text", "posted by hand, not by the agent", "")
+		repo := fs.String("repo", "", "post a PR comment on this owner/name instead of a post on x.com")
 		fs.Parse(args)
-		id, err := (&egress.SimPlatform{Path: *pf}).Write(*text, "human-native-client")
+		var id string
+		var err error
+		if *repo != "" {
+			id, err = egress.SimGitHub{Path: *pf}.Write(*repo, *text, "human-native-client")
+		} else {
+			id, err = (&egress.SimPlatform{Path: *pf}).Write(*text, "human-native-client")
+		}
 		must(err)
 		fmt.Println(id)
 	default:
@@ -157,6 +170,6 @@ func must(err error) {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: attestd {vendor-keygen|measure|log|publish|app|gate|canary|reconcile|native-post} [flags]")
+	fmt.Fprintln(os.Stderr, "usage: attestd {vendor-keygen|measure|log|publish|app|gate|canary|reconcile|review|verify-review|native-post} [flags]")
 	os.Exit(2)
 }

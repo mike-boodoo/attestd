@@ -41,8 +41,10 @@ type Enclave struct {
 
 // Action is what an enclave signs when it causes an effect outside itself.
 type Action struct {
-	Dest         string `json:"dest"`        // "x.com", "git:github.com/o/r", "exec"
-	ArtifactID   string `json:"artifact_id"` // tweet id, commit sha, run id
+	Dest         string `json:"dest"`                 // "x.com", "git:github.com/o/r", "exec"
+	ArtifactID   string `json:"artifact_id"`          // tweet id, commit sha, run id
+	Subject      string `json:"subject,omitempty"`    // what the action is about, e.g. "pull/42@<head sha>"
+	InputHash    string `json:"input_hash,omitempty"` // sha256 of the input the agent judged, e.g. the diff
 	PromptHash   string `json:"prompt_hash"`
 	ResponseHash string `json:"response_hash"`
 	ModelHost    string `json:"model_host,omitempty"`

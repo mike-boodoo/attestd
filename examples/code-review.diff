@@ -1,0 +1,9 @@
+diff --git a/client.go b/client.go
+--- a/client.go
++++ b/client.go
+@@ -10,3 +10,5 @@ func newClient() *http.Client {
+ 	tr := &http.Transport{}
++	tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS13}
++	apiKey := os.Getenv("PAYMENTS_API_KEY")
+ 	return &http.Client{Transport: tr}
+ }

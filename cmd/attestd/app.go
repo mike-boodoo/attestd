@@ -18,6 +18,7 @@ import (
 	"github.com/mike-boodoo/attestd/internal/egress"
 	"github.com/mike-boodoo/attestd/internal/quote"
 	"github.com/mike-boodoo/attestd/internal/ratls"
+	"github.com/mike-boodoo/attestd/internal/review"
 	"github.com/mike-boodoo/attestd/internal/tlog"
 )
 
@@ -31,8 +32,8 @@ func runApp(args []string) {
 	tcb := fs.Uint("tcb", 5, "SIM: platform TCB version")
 	debug := fs.Bool("debug", false, "SIM: run as a debug TEE")
 	logURL := fs.String("log", "http://127.0.0.1:7000", "")
-	platform := fs.String("platform", "platform.jsonl", "sim destination (stands in for X)")
-	real := fs.Bool("real", false, "use Anthropic + X APIs (needs ANTHROPIC_API_KEY, X_USER_TOKEN)")
+	platform := fs.String("platform", "platform.jsonl", "sim destination file (stands in for X and GitHub)")
+	real := fs.Bool("real", false, "use Anthropic, X and GitHub APIs (needs ANTHROPIC_API_KEY, X_USER_TOKEN, GITHUB_TOKEN)")
 	model := fs.String("model", "claude-sonnet-5-5", "")
 	fs.Parse(args)
 
@@ -49,56 +50,129 @@ func runApp(args []string) {
 	must(lc.Post("/v1/enclave", tlog.Enclave{SPKIHash: id.SPKIHash, PubKey: hex.EncodeToString(spki), Quote: id.Quote}))
 	log.Printf("mr_image=%s… spki=%s… registered in log", tee.mr[:12], id.SPKIHash[:12])
 
-	var m egress.Model = egress.SimModel{}
-	var sink egress.Sink = &egress.SimPlatform{Path: *platform}
-	if *real {
-		m = egress.AnthropicModel{Key: os.Getenv("ANTHROPIC_API_KEY"), Model: *model}
-		sink = egress.XSink{Token: os.Getenv("X_USER_TOKEN")}
+	a := &agent{
+		mr: tee.mr, id: id, lc: lc,
+		model: egress.SimModel{}, sink: &egress.SimPlatform{Path: *platform},
+		reviewer: review.SimReviewer{}, comments: egress.SimGitHub{Path: *platform},
 	}
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /hello", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, map[string]any{"hello": "from inside the enclave", "mr_image": tee.mr, "spki": id.SPKIHash})
-	})
-	// POST /act {"prompt": "..."} → model → destination → signed action in log.
-	mux.HandleFunc("POST /act", func(w http.ResponseWriter, r *http.Request) {
-		var in struct{ Prompt string }
-		if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Prompt == "" {
-			http.Error(w, "need prompt", 400)
-			return
-		}
-		text, host, err := m.Complete(r.Context(), in.Prompt)
-		if err != nil {
-			http.Error(w, err.Error(), 502)
-			return
-		}
-		artifact, err := sink.Publish(r.Context(), text)
-		if err != nil {
-			http.Error(w, err.Error(), 502)
-			return
-		}
-		a := tlog.Action{
-			Dest: sink.Dest(), ArtifactID: artifact,
-			PromptHash: quote.HashHex([]byte(in.Prompt)), ResponseHash: quote.HashHex([]byte(text)),
-			ModelHost: host, SPKIHash: id.SPKIHash, Time: time.Now().Unix(),
-		}
-		a.Sig = signAction(id.Key, a)
-		if err := lc.Post("/v1/action", a); err != nil {
-			// The effect happened but is unlogged: reconcile will flag it as bypass.
-			http.Error(w, "published but log append failed: "+err.Error(), 500)
-			return
-		}
-		writeJSON(w, map[string]any{"artifact_id": artifact, "text": text, "prompt_hash": a.PromptHash})
-	})
+	if *real {
+		key := os.Getenv("ANTHROPIC_API_KEY")
+		a.model = egress.AnthropicModel{Key: key, Model: *model}
+		a.sink = egress.XSink{Token: os.Getenv("X_USER_TOKEN")}
+		a.reviewer = egress.AnthropicModel{Key: key, Model: *model, MaxTokens: 2048}
+		a.comments = egress.GitHubSink{Token: os.Getenv("GITHUB_TOKEN")}
+	}
 
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           mux,
+		Handler:           a.routes(),
 		TLSConfig:         &tls.Config{Certificates: []tls.Certificate{id.Cert}, MinVersion: tls.VersionTLS13},
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	log.Printf("RA-TLS listening %s", *addr)
 	must(srv.ListenAndServeTLS("", ""))
+}
+
+// agent is the enclave workload: an attested key plus its outbound legs.
+type agent struct {
+	mr       string
+	id       *ratls.Identity
+	lc       tlog.Client
+	model    egress.Model
+	sink     egress.Sink
+	reviewer egress.Model
+	comments egress.CommentSink
+}
+
+func (a *agent) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /hello", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, map[string]any{"hello": "from inside the enclave", "mr_image": a.mr, "spki": a.id.SPKIHash})
+	})
+	mux.HandleFunc("POST /act", a.act)
+	mux.HandleFunc("POST /review", a.review)
+	return mux
+}
+
+// POST /act {"prompt": "..."} → model → destination → signed action in log.
+func (a *agent) act(w http.ResponseWriter, r *http.Request) {
+	var in struct{ Prompt string }
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Prompt == "" {
+		http.Error(w, "need prompt", 400)
+		return
+	}
+	text, host, err := a.model.Complete(r.Context(), in.Prompt)
+	if err != nil {
+		http.Error(w, err.Error(), 502)
+		return
+	}
+	artifact, err := a.sink.Publish(r.Context(), text)
+	if err != nil {
+		http.Error(w, err.Error(), 502)
+		return
+	}
+	act := tlog.Action{
+		Dest: a.sink.Dest(), ArtifactID: artifact,
+		PromptHash: quote.HashHex([]byte(in.Prompt)), ResponseHash: quote.HashHex([]byte(text)),
+		ModelHost: host, SPKIHash: a.id.SPKIHash, Time: time.Now().Unix(),
+	}
+	if _, err := a.logAction(&act); err != nil {
+		// The effect happened but is unlogged: reconcile will flag it as bypass.
+		http.Error(w, "published but log append failed: "+err.Error(), 500)
+		return
+	}
+	writeJSON(w, map[string]any{"artifact_id": artifact, "text": text, "prompt_hash": act.PromptHash})
+}
+
+// POST /review {"repo","pr","head_sha","diff"} → reviewer model → PR comment →
+// signed action binding the comment to the exact diff, prompt and body.
+func (a *agent) review(w http.ResponseWriter, r *http.Request) {
+	var req review.Request
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "bad json: "+err.Error(), 400)
+		return
+	}
+	if err := req.Validate(); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	prompt := review.Prompt(req)
+	text, host, err := a.reviewer.Complete(r.Context(), prompt)
+	if err != nil {
+		http.Error(w, err.Error(), 502)
+		return
+	}
+	verdict, findings, err := review.Parse(text)
+	if err != nil {
+		http.Error(w, "nothing posted: "+err.Error(), 502)
+		return
+	}
+	body := review.Render(req, verdict, findings, a.mr, a.id.SPKIHash)
+	comment, err := a.comments.Comment(r.Context(), req.Repo, req.PR, body)
+	if err != nil {
+		http.Error(w, err.Error(), 502)
+		return
+	}
+	act := tlog.Action{
+		Dest: egress.GitDest(req.Repo), ArtifactID: comment,
+		Subject: req.Subject(), InputHash: req.DiffHash(),
+		PromptHash: quote.HashHex([]byte(prompt)), ResponseHash: quote.HashHex([]byte(body)),
+		ModelHost: host, SPKIHash: a.id.SPKIHash, Time: time.Now().Unix(),
+	}
+	idx, err := a.logAction(&act)
+	if err != nil {
+		http.Error(w, "comment posted but log append failed: "+err.Error(), 500)
+		return
+	}
+	writeJSON(w, map[string]any{
+		"comment_id": comment, "verdict": verdict, "findings": findings,
+		"log_index": idx, "body": body, "action": act,
+	})
+}
+
+func (a *agent) logAction(act *tlog.Action) (int64, error) {
+	act.Sig = signAction(a.id.Key, *act)
+	return a.lc.Append("/v1/action", act)
 }
 
 func signAction(k *ecdsa.PrivateKey, a tlog.Action) []byte {

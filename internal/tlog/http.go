@@ -153,6 +153,12 @@ func (c Client) http() *http.Client {
 }
 
 func (c Client) Post(path string, v any) error {
+	_, err := c.Append(path, v)
+	return err
+}
+
+// Append posts an entry and returns its index in the log.
+func (c Client) Append(path string, v any) (int64, error) {
 	b, _ := json.Marshal(v)
 	req, _ := http.NewRequest("POST", c.Base+path, bytes.NewReader(b))
 	req.Header.Set("Content-Type", "application/json")
@@ -161,14 +167,18 @@ func (c Client) Post(path string, v any) error {
 	}
 	resp, err := c.http().Do(req)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer resp.Body.Close()
+	msg, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode/100 != 2 {
-		msg, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(msg)))
+		return 0, fmt.Errorf("%s: %s", resp.Status, strings.TrimSpace(string(msg)))
 	}
-	return nil
+	var out struct {
+		Index int64 `json:"index"`
+	}
+	_ = json.Unmarshal(msg, &out)
+	return out.Index, nil
 }
 
 func (c Client) Entries(kind string) ([]Indexed, error) {
