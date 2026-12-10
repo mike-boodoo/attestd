@@ -1,0 +1,107 @@
+{
+  "statement": "Comment 1876679283 on github.com/acme/payments/pull/42 (verdict LGTM) was written by reviewer build \"attestd-reviewer\" (git:attestd@v0.2.0, mr_image f9dacdf6ba59…) running in a sim TEE (tcb 5, debug=false), after reviewing exactly the diff with sha256 f77d58008d0f… at commit 8e1d0c4b2a6f. Nobody outside that build could have produced the signature.",
+  "claims": {
+    "repo": "acme/payments",
+    "pr": 42,
+    "head_sha": "8e1d0c4b2a6f9e3d7c5b1a0f2e4d6c8b0a9f7e5d",
+    "comment_id": "1876679283",
+    "verdict": "LGTM",
+    "diff_sha256": "f77d58008d0f0a432ff1a12141fbfbcebfce2e26f793938fdcd7f33a317c910c",
+    "reviewer_build": {
+      "name": "attestd-reviewer",
+      "source": "git:attestd@v0.2.0",
+      "mr_image": "f9dacdf6ba591328a888aff3fe66029325c49edf4f5fd79b75b6c781ce8281f8"
+    },
+    "tee": {
+      "platform": "sim",
+      "tcb": 5,
+      "debug": false
+    },
+    "model_host": "sim-reviewer.local",
+    "signed_at": 1796912210
+  },
+  "evidence": {
+    "action_index": 3,
+    "action": {
+      "dest": "git:github.com/acme/payments",
+      "artifact_id": "1876679283",
+      "subject": "pull/42@8e1d0c4b2a6f9e3d7c5b1a0f2e4d6c8b0a9f7e5d",
+      "input_hash": "f77d58008d0f0a432ff1a12141fbfbcebfce2e26f793938fdcd7f33a317c910c",
+      "prompt_hash": "ea976c416684125d54e3581c861318dc1cd3d7a81bfd1c1995742325fe7b375e",
+      "response_hash": "99ac952df30380ff34dbacb7612eb5960feb8db36d15306609e7b2ccfb5a62a0",
+      "model_host": "sim-reviewer.local",
+      "spki_hash": "32aed660f1cb3b1422d3fd2a608bfae7533da31fcd415600712cb1e96f40e7e9",
+      "time": 1796912210,
+      "sig": "MEUCIQDQJOOPliIAfvQC328tIAzxS3opf80XGYMAZ0j0cTybjAIgL31PFTmRQbiyX9Ej3xrT2TrIyOAKUcl0ojprG1WUNtk="
+    },
+    "enclave": {
+      "spki_hash": "32aed660f1cb3b1422d3fd2a608bfae7533da31fcd415600712cb1e96f40e7e9",
+      "pubkey": "3059301306072a8648ce3d020106082a8648ce3d03010703420004f94d6318eec78bec3a0e8c26d5d283f1a443e64b96392b328119bc8505977597bced94f1b93e6ac12b32386b28d3ba576bdce4429808d3bcb6753b19face198a",
+      "quote": "eyJib2R5Ijp7InBsYXRmb3JtIjoic2ltIiwidGNiIjo1LCJkZWJ1ZyI6ZmFsc2UsIm1yX2ltYWdlIjoiZjlkYWNkZjZiYTU5MTMyOGE4ODhhZmYzZmU2NjAyOTMyNWM0OWVkZjRmNWZkNzliNzViNmM3ODFjZTgyODFmOCIsInJlcG9ydF9kYXRhIjoiMzJhZWQ2NjBmMWNiM2IxNDIyZDNmZDJhNjA4YmZhZTc1MzNkYTMxZmNkNDE1NjAwNzEyY2IxZTk2ZjQwZTdlOSIsImlzc3VlZF9hdCI6MTc5NjkxMjIxMH0sInNpZ25lciI6IjU1ZjcxYjhhZTlhYTRmZGMwZDAxOTk5ZjA4NjhkMmQ2NTU5M2NhZGYyYzUyMTc4YWE4NjQxNjhlNDA2N2IzZjkiLCJzaWciOiJ6UHVmU2I0dnJIWCt5eUVXRGVzUWR0aTF4S3dqUTJtUHhKYVZFNG94aU5USGJad0lQczhlZUxRc3hFUVgvTkRSY2ZhbG1qaWhRUjl5L0xVWWhvZk5DUT09In0="
+    },
+    "measurement_index": 0,
+    "measurement": {
+      "mr_image": "f9dacdf6ba591328a888aff3fe66029325c49edf4f5fd79b75b6c781ce8281f8",
+      "name": "attestd-reviewer",
+      "source": "git:attestd@v0.2.0"
+    },
+    "inclusion_proof": {
+      "index": 3,
+      "size": 4,
+      "entry": "{\"kind\":\"action\",\"time\":1796912210,\"data\":{\"dest\":\"git:github.com/acme/payments\",\"artifact_id\":\"1876679283\",\"subject\":\"pull/42@8e1d0c4b2a6f9e3d7c5b1a0f2e4d6c8b0a9f7e5d\",\"input_hash\":\"f77d58008d0f0a432ff1a12141fbfbcebfce2e26f793938fdcd7f33a317c910c\",\"prompt_hash\":\"ea976c416684125d54e3581c861318dc1cd3d7a81bfd1c1995742325fe7b375e\",\"response_hash\":\"99ac952df30380ff34dbacb7612eb5960feb8db36d15306609e7b2ccfb5a62a0\",\"model_host\":\"sim-reviewer.local\",\"spki_hash\":\"32aed660f1cb3b1422d3fd2a608bfae7533da31fcd415600712cb1e96f40e7e9\",\"time\":1796912210,\"sig\":\"MEUCIQDQJOOPliIAfvQC328tIAzxS3opf80XGYMAZ0j0cTybjAIgL31PFTmRQbiyX9Ej3xrT2TrIyOAKUcl0ojprG1WUNtk=\"}}",
+      "path": [
+        "4000bd4442cfa9c98c8418729a1cd005b37316d8f5e887ff12841ac152851844",
+        "e9496ffb0bf14ad041169739cb15d275fae89f689d6ea29bbd4dad408cbaa365"
+      ],
+      "root": "0981d3763e14afe68222c85fc027d9b4ff262030116f9e3fa31f6e023f91eb62"
+    },
+    "signed_tree_head": {
+      "size": 4,
+      "root": "0981d3763e14afe68222c85fc027d9b4ff262030116f9e3fa31f6e023f91eb62",
+      "time": 1796912210,
+      "sig": "EM40dqvw74X3NLwSbZn9zd0kC5E2Ga5wiJWAXELqpccIXu3geMS1sMylNyfZdxzNDKEXggYrCvaiFFqhT+C9AQ=="
+    }
+  },
+  "checks": [
+    {
+      "name": "action_logged",
+      "ok": true,
+      "detail": "signed action for git:github.com/acme/payments comment 1876679283 is in the log"
+    },
+    {
+      "name": "tree_head_signed",
+      "ok": true,
+      "detail": "tree head size 4 root 0981d3763e14… signed by log key"
+    },
+    {
+      "name": "chain",
+      "ok": true,
+      "detail": "action signature, TEE quote, published build and inclusion proof verify"
+    },
+    {
+      "name": "commit",
+      "ok": true,
+      "detail": "review covers pull/42@8e1d0c4b2a6f9e3d7c5b1a0f2e4d6c8b0a9f7e5d"
+    },
+    {
+      "name": "diff",
+      "ok": true,
+      "detail": "your diff is the one the reviewer judged (sha256 f77d58008d0f…)"
+    },
+    {
+      "name": "prompt",
+      "ok": true,
+      "detail": "model got the published instructions plus this diff"
+    },
+    {
+      "name": "comment",
+      "ok": true,
+      "detail": "comment text is byte-for-byte what the enclave signed"
+    },
+    {
+      "name": "verdict",
+      "ok": true,
+      "detail": "comment states LGTM"
+    }
+  ]
+}
