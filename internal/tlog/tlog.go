@@ -4,6 +4,7 @@
 //	measurement  a builder publishes an expected MRImage (reproducible build output)
 //	enclave      a running enclave registers its quote + SPKI once
 //	action       an enclave records a side effect (post, commit, exec) it signed
+//	usage        an enclave records a signed, hash-chained usage statement
 //
 // Verifiers only accept measurements that appear here (measurement
 // transparency); reconciliation walks action entries back to a measurement.
@@ -57,6 +58,33 @@ func (a Action) SigningBytes() []byte {
 	a.Sig = nil
 	b, _ := json.Marshal(a)
 	return b
+}
+
+// Usage is one metering period, signed by the enclave that did the work.
+// Statements from one enclave form a hash chain (Seq from 0, Prev = Hash of
+// the previous one), so dropping, reordering or forking them is detectable.
+// The platform can't inflate a bill it has to justify with these, and the
+// tenant can't deny usage its own attested code signed.
+type Usage struct {
+	SPKIHash string            `json:"spki_hash"`
+	Seq      uint64            `json:"seq"`
+	From     int64             `json:"from"` // unix seconds, period start
+	To       int64             `json:"to"`   // unix seconds, period end
+	Counters map[string]uint64 `json:"counters"`
+	Prev     string            `json:"prev"` // hex sha256 of the previous statement's signing bytes; "" for seq 0
+	Sig      []byte            `json:"sig"`  // ECDSA over Usage with Sig empty
+}
+
+func (u Usage) SigningBytes() []byte {
+	u.Sig = nil
+	b, _ := json.Marshal(u) // map keys are sorted: deterministic
+	return b
+}
+
+// Hash is what the next statement's Prev must equal.
+func (u Usage) Hash() string {
+	s := sha256.Sum256(u.SigningBytes())
+	return hex.EncodeToString(s[:])
 }
 
 type STH struct {

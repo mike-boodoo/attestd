@@ -1,0 +1,7 @@
+# Pods in namespaces with this label go through the attestd admission check.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: agents
+  labels:
+    attestd.dev/enforce: "true"

@@ -1,0 +1,56 @@
+# One tenant's agent, each pod in its own confidential VM.
+#
+# runtimeClassName comes from the Confidential Containers operator
+# (kata-qemu-snp on AMD SEV-SNP nodes, kata-qemu-tdx on Intel TDX nodes).
+#
+# The initdata annotation is what the hardware report measures (CoCo binds
+# its digest into HOSTDATA / MRCONFIGID). Publish its sha256 before deploying:
+#
+#   kubectl get -f agent.yaml -o jsonpath=... | sha256sum    # or:
+#   attestd measure initdata.toml                           # same bytes as below
+#   attestd publish --mr <hash> --name x-agent --source git:<commit>
+#
+# The broker URL and pin must be covered by the measurement, or a host could
+# point the pod at a fake broker. Container args are NOT measured by
+# themselves: replace the placeholder policy.rego below with the output of
+# CoCo's genpolicy, which pins this pod's images and args, so the --kbs-pin
+# arg is fixed by the initdata hash too. (attestd.toml carries the same
+# values for workloads that read config from initdata instead.)
+# Check the annotation name against your CoCo release. UNTESTED on hardware.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: x-agent, namespace: agents}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: x-agent}}
+  template:
+    metadata:
+      labels: {app: x-agent}
+      annotations:
+        io.katacontainers.config.hypervisor.cc_init_data: |
+          version = "0.1.0"
+          algorithm = "sha256"
+          [data]
+          "attestd.toml" = '''
+          kbs = "https://kbs.example.com:7443"
+          kbs_pin = "REPLACE_WITH_BROKER_PIN"
+          log = "https://log.example.com"
+          '''
+          "policy.rego" = '''
+          package agent_policy
+          default ExecProcessRequest := false
+          default ReadStreamRequest := false
+          '''
+    spec:
+      runtimeClassName: kata-qemu-snp
+      containers:
+        - name: agent
+          image: ghcr.io/mike-boodoo/attestd@sha256:REPLACE_WITH_DIGEST
+          args: [app, --addr=:8443, --real, --log=https://log.example.com,
+                 --kbs=https://kbs.example.com:7443, --kbs-pin=REPLACE_WITH_BROKER_PIN,
+                 --meter-every=1m]
+          ports: [{containerPort: 8443}]
+          # No env secrets: ANTHROPIC_API_KEY, X_USER_TOKEN, GITHUB_TOKEN come
+          # from the broker after attestation. Anything here would be visible
+          # to whoever runs the cluster, and reconcile would rightly call the
+          # resulting posts bypasses.

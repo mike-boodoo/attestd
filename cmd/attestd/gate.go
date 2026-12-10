@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -20,17 +22,21 @@ import (
 	"github.com/mike-boodoo/attestd/internal/policy"
 	"github.com/mike-boodoo/attestd/internal/quote"
 	"github.com/mike-boodoo/attestd/internal/ratls"
+	"github.com/mike-boodoo/attestd/internal/receipt"
+	"github.com/mike-boodoo/attestd/internal/tlog"
 )
 
 type route struct {
 	Prefix   string `json:"prefix"`
 	Upstream string `json:"upstream"`
-	Attest   bool   `json:"attest"`
+	Attest   bool   `json:"attest"`  // RA-TLS: the TLS session must end in the enclave
+	Receipt  bool   `json:"receipt"` // receipts: for upstreams behind a TLS-terminating edge
 }
 
 type gate struct {
 	v      quote.Verifier
 	p      policy.Policy
+	rv     receipt.Verifier
 	ev     *events.Store
 	routes []route
 }
@@ -52,7 +58,8 @@ func runGate(args []string) {
 	b, err := os.ReadFile(*routesF)
 	must(err)
 	must(json.Unmarshal(b, &routes))
-	g := &gate{v: v, p: p, ev: ev, routes: routes}
+	g := &gate{v: v, p: p, ev: ev, routes: routes,
+		rv: receipt.Verifier{V: v, P: p, Lookup: receipt.LogLookup(tlog.Client{Base: *pf.logURL})}}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /_gate/", g.dashboard)
@@ -62,7 +69,7 @@ func runGate(args []string) {
 	mux.HandleFunc("POST /_gate/report", g.report)
 	for _, rt := range routes {
 		mux.Handle(rt.Prefix, g.proxy(rt))
-		log.Printf("route %s → %s attest=%v", rt.Prefix, rt.Upstream, rt.Attest)
+		log.Printf("route %s → %s attest=%v receipt=%v", rt.Prefix, rt.Upstream, rt.Attest, rt.Receipt)
 	}
 	log.Printf("gate listening %s (dashboard /_gate/)", *addr)
 	must(listen(*addr, mux))
@@ -95,7 +102,16 @@ func (g *gate) proxy(rt route) http.Handler {
 	}
 	rp.ModifyResponse = func(resp *http.Response) error {
 		e := events.Event{Source: "proxy", Route: rt.Prefix, Upstream: rt.Upstream, Detail: resp.Request.Method + " " + resp.Request.URL.Path}
-		if !rt.Attest {
+		if rt.Receipt {
+			body, err := g.checkReceipt(resp)
+			if err != nil {
+				return err // → ErrorHandler: 502 with the reason, recorded there
+			}
+			e.Attested, e.Reason, e.MRImage, e.TCB = true, "ok", body.MRImage, body.TCB
+			resp.Header.Set("X-Attestation", "verified-receipt")
+			resp.Header.Set("X-Attested-MR-Image", body.MRImage)
+			resp.Header.Set("X-Attested-TCB", fmt.Sprint(body.TCB))
+		} else if !rt.Attest {
 			e.Reason = string(policy.Unattested)
 			resp.Header.Set("X-Attestation", "none")
 		} else if resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0 {
@@ -119,7 +135,62 @@ func (g *gate) proxy(rt route) http.Handler {
 		g.ev.Record(events.Event{Source: "proxy", Route: rt.Prefix, Upstream: rt.Upstream, Reason: reason, Detail: err.Error()})
 		http.Error(w, "attestation gate: "+reason, http.StatusBadGateway)
 	}
-	return http.StripPrefix(strings.TrimSuffix(rt.Prefix, "/"), rp)
+	var h http.Handler = rp
+	if rt.Receipt {
+		h = withReceiptNonce(rp)
+	}
+	return http.StripPrefix(strings.TrimSuffix(rt.Prefix, "/"), h)
+}
+
+type receiptCtx struct{}
+
+type pending struct {
+	nonce   string
+	reqBody []byte
+}
+
+// withReceiptNonce buffers the request body (its hash is in the receipt) and
+// adds a fresh nonce the enclave must echo, so a replayed response fails.
+func withReceiptNonce(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, err := io.ReadAll(io.LimitReader(r.Body, receipt.MaxBody+1))
+		if err != nil || len(b) > receipt.MaxBody {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		p := pending{nonce: receipt.NewNonce(), reqBody: b}
+		r = r.WithContext(context.WithValue(r.Context(), receiptCtx{}, p))
+		r.Body = io.NopCloser(bytes.NewReader(b))
+		r.Header.Set(receipt.NonceHeader, p.nonce)
+		r.Header.Del(receipt.Header)
+		next.ServeHTTP(w, r)
+	})
+}
+
+// checkReceipt verifies the upstream's receipt against what the gate sent and
+// received, then puts the (unchanged) body back for the caller.
+func (g *gate) checkReceipt(resp *http.Response) (quote.Body, error) {
+	p, _ := resp.Request.Context().Value(receiptCtx{}).(pending)
+	b, err := io.ReadAll(io.LimitReader(resp.Body, receipt.MaxBody+1))
+	resp.Body.Close()
+	if err != nil {
+		return quote.Body{}, err
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(b))
+	_, body, err := g.rv.Verify(resp.Header.Get(receipt.Header), receipt.Expect{
+		Method: resp.Request.Method, Path: resp.Request.URL.RequestURI(), Status: resp.StatusCode,
+		ReqBody: p.reqBody, RespBody: b, Nonce: p.nonce,
+	})
+	g.ev.Record(events.Event{Source: "verify", Upstream: resp.Request.URL.Host, Attested: err == nil,
+		Reason: string(policy.ReasonOf(err)), MRImage: body.MRImage, TCB: body.TCB, Detail: "receipt " + errText(err)})
+	return body, err
+}
+
+func errText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 // verify dials an upstream, runs RA-TLS verification, and reports the result.

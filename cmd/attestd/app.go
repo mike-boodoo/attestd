@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -13,11 +14,15 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/mike-boodoo/attestd/internal/egress"
+	"github.com/mike-boodoo/attestd/internal/kbs"
+	"github.com/mike-boodoo/attestd/internal/meter"
 	"github.com/mike-boodoo/attestd/internal/quote"
 	"github.com/mike-boodoo/attestd/internal/ratls"
+	"github.com/mike-boodoo/attestd/internal/receipt"
 	"github.com/mike-boodoo/attestd/internal/review"
 	"github.com/mike-boodoo/attestd/internal/tlog"
 )
@@ -35,6 +40,11 @@ func runApp(args []string) {
 	platform := fs.String("platform", "platform.jsonl", "sim destination file (stands in for X and GitHub)")
 	real := fs.Bool("real", false, "use Anthropic, X and GitHub APIs (needs ANTHROPIC_API_KEY, X_USER_TOKEN, GITHUB_TOKEN)")
 	model := fs.String("model", "claude-sonnet-5-5", "")
+	kbsURL := fs.String("kbs", "", "key broker URL; when set, secrets come only from it (no env fallback)")
+	kbsPin := fs.String("kbs-pin", "", "hex sha256 of the broker's SPKI (printed by `attestd kbs`)")
+	kbsFetch := fs.String("kbs-fetch", "", "comma-separated secrets to fetch at startup (to prove the broker path)")
+	receipts := fs.Bool("receipts", true, "sign every response (Attestd-Receipt) so attestation survives a TLS-terminating edge")
+	meterEvery := fs.Duration("meter-every", 0, "post signed usage statements to the log this often (0 = off)")
 	fs.Parse(args)
 
 	img, err := os.ReadFile(*image)
@@ -55,17 +65,45 @@ func runApp(args []string) {
 		model: egress.SimModel{}, sink: &egress.SimPlatform{Path: *platform},
 		reviewer: review.SimReviewer{}, comments: egress.SimGitHub{Path: *platform},
 	}
+
+	// Secrets: from the key broker after attestation, or (pre-broker) from env.
+	var kc *kbs.Client
+	if *kbsURL != "" {
+		kc = &kbs.Client{URL: *kbsURL, ID: id, PinSPKI: *kbsPin}
+	}
+	secret := secretSource(kc)
+	for _, name := range strings.Split(*kbsFetch, ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			_ = secret(name) // fatal on refusal; the value stays in memory only
+			a.brokered = append(a.brokered, name)
+		}
+	}
+	if len(a.brokered) > 0 {
+		log.Printf("fetched %v from the key broker after attestation", a.brokered)
+	}
 	if *real {
-		key := os.Getenv("ANTHROPIC_API_KEY")
+		key := secret("ANTHROPIC_API_KEY")
 		a.model = egress.AnthropicModel{Key: key, Model: *model}
-		a.sink = egress.XSink{Token: os.Getenv("X_USER_TOKEN")}
+		a.sink = egress.XSink{Token: secret("X_USER_TOKEN")}
 		a.reviewer = egress.AnthropicModel{Key: key, Model: *model, MaxTokens: 2048}
-		a.comments = egress.GitHubSink{Token: os.Getenv("GITHUB_TOKEN")}
+		a.comments = egress.GitHubSink{Token: secret("GITHUB_TOKEN")}
+	}
+
+	handler := a.routes()
+	if *receipts {
+		handler = receipt.Middleware(id.Key, id.SPKIHash, handler)
+	}
+	if *meterEvery > 0 {
+		a.meter = meter.New(id.Key, id.SPKIHash)
+		a.meter.Post = func(u tlog.Usage) error { return lc.Post("/v1/usage", u) }
+		handler = a.meter.Middleware(handler)
+		go a.meter.Run(context.Background(), *meterEvery, func(err error) { log.Printf("meter: %v (will retry)", err) })
+		log.Printf("metering: signed usage to the log every %s", *meterEvery)
 	}
 
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           a.routes(),
+		Handler:           handler,
 		TLSConfig:         &tls.Config{Certificates: []tls.Certificate{id.Cert}, MinVersion: tls.VersionTLS13},
 		ReadHeaderTimeout: 10 * time.Second,
 	}
@@ -82,12 +120,32 @@ type agent struct {
 	sink     egress.Sink
 	reviewer egress.Model
 	comments egress.CommentSink
+	meter    *meter.Meter // nil = metering off
+	brokered []string     // secret names received from the key broker
+}
+
+func (a *agent) count(name string, n int) {
+	if a.meter != nil {
+		a.meter.Add(name, uint64(n))
+	}
 }
 
 func (a *agent) routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /hello", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, map[string]any{"hello": "from inside the enclave", "mr_image": a.mr, "spki": a.id.SPKIHash})
+		writeJSON(w, map[string]any{"hello": "from inside the enclave", "mr_image": a.mr, "spki": a.id.SPKIHash, "secrets_from_kbs": a.brokered})
+	})
+	mux.HandleFunc("POST /meter/flush", func(w http.ResponseWriter, r *http.Request) {
+		if a.meter == nil {
+			http.Error(w, "metering off", http.StatusNotFound)
+			return
+		}
+		posted, err := a.meter.Flush()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, map[string]any{"posted": len(posted)})
 	})
 	mux.HandleFunc("POST /act", a.act)
 	mux.HandleFunc("POST /review", a.review)
@@ -106,6 +164,9 @@ func (a *agent) act(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 502)
 		return
 	}
+	a.count("model_calls", 1)
+	a.count("model_prompt_bytes", len(in.Prompt))
+	a.count("model_response_bytes", len(text))
 	artifact, err := a.sink.Publish(r.Context(), text)
 	if err != nil {
 		http.Error(w, err.Error(), 502)
@@ -142,6 +203,9 @@ func (a *agent) review(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 502)
 		return
 	}
+	a.count("model_calls", 1)
+	a.count("model_prompt_bytes", len(prompt))
+	a.count("model_response_bytes", len(text))
 	verdict, findings, err := review.Parse(text)
 	if err != nil {
 		http.Error(w, "nothing posted: "+err.Error(), 502)
@@ -200,6 +264,8 @@ func (t simTEE) Quote(reportData string) ([]byte, error) {
 	})
 	return q.Marshal(), nil
 }
+
+var getenv = os.Getenv
 
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
